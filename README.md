@@ -23,12 +23,34 @@
 ```text
 多个邮箱 (QQ / 163 / 126 / Gmail / 工作邮箱等，IMAP + 独立授权码)
   └── Himalaya CLI v2 (本地多账号配置 + chmod 600 隔离凭证文件)
-        ├── [每 10 分钟] 本地规则引擎扫描新未读 (纯脚本，零 LLM 消耗，只读 BODY.PEEK)
+        ├── [每 10 分钟] 本地规则引擎扫描新未读 (纯脚本，零 LLM 消耗，只读信封、不触发已读)
         │     ├── 命中静默规则（且未含高敏排除词）→ 自动标已读 / 移入广告箱
         │     └── 未命中屏蔽 → 摘要后推送 IM 交互卡片（带「标已读」「可退订」状态）
         ├── [每日 09:30 + 每 6 小时] 历史未读汇总卡片 + 温和提醒
         └── [每日 1 次] 大模型巡检候选邮件 → 过滤一次性工具信 → 推送「规则建议卡片」（接受 / 忽略）
 ```
+
+---
+
+## 平台差异：卡片上的「按钮」到底怎么落地
+
+设计稿里的「标已读 / 接受 / 忽略」按钮，在**不同 IM 平台上实现难度差很多**，接线前先看清：
+
+| 平台 | 消息带按钮 | 按钮回调归谁 | 在 Hermes 里的现状（2026-12 查证） |
+| :--- | :--- | :--- | :--- |
+| **Discord** | message components 渲染在消息上，但内置 View 会随超时/重启失效，持久按钮要用 `timeout=None` + 固定 `custom_id` | 你的 bot（需要在网关侧注册 interaction handler） | 需要自定义 bot/插件；Hermes 内置 gateway 未暴露组件回调 |
+| **飞书** | interactive card + 卡片回调 | 你的 bot（回调地址） | 同上，需自建应用 |
+| **Telegram** | inline keyboard，`callback_data` **永不过期** | **只有发送该消息的 bot 能收到** `callback_query` | Hermes 只给内置流程发按钮（clarify / 审批 / 模型与选项选择器 / 斜杠确认）；cron 推送带按钮还没做 |
+
+关键结论（都是查上游 issue 得到的，不是猜的）：
+
+- 上游 **#78999**（open）：*Cron deliveries: native action buttons (Telegram inline keyboards / Discord components) for approval flows* —— 想做的正是这件事，还没实现。
+- 上游 **#163159**（open）：`[Feature]: Plugin hook for Telegram inline-button callbacks` —— 目前要在 Hermes 内部接按钮回调，只能 patch `plugins/platforms/telegram/adapter.py`，而这份 patch 每次升级都会冲突。
+- 因此在**不改 Hermes 源码**的前提下，两条可行路径：
+  1. **另起一个自己的 bot**（独立 token + 长轮询）：自己发带 `inline_keyboard` 的卡片，自己收 `callback_query` 改状态。Hermes 只负责生成内容，不参与按钮。这是目前唯一稳定做法。
+  2. **不追求按钮**：卡片里带上「账号 + 邮件 ID」，用户回一句「标已读 gmail 123」，由 Agent 执行。零额外进程，但要打字。
+
+另外一个常见误解：**Telegram 的按钮本身没有超时**，`callback_data` 永久有效；90 秒是 Hermes `clarify` 自己设的等待上限。所以「第二天再点」的体验是可以做到的，前提是走路由 1。
 
 ---
 
@@ -45,12 +67,12 @@
 1. [01 - Himalaya CLI 与多邮箱 IMAP 安全接入](docs/01-himalaya-and-imap-setup.md)
    - Himalaya v2 安装与配置结构（`~/.config/himalaya/config.toml`）
    - 为什么只用**独立授权码 / 客户端专用密码**，不交邮箱主密码
-   - 本地凭证隔离存储（`~/.hermes/secrets/mail/*.pass` + `chmod 600` + `password.command`）
+   - 本地凭证隔离存储（`~/.hermes/secrets/mail/*.pass` + `chmod 600` + `imap.sasl.<mech>.password.command`）
    - Himalaya v2 与网上常见 v1 旧教程的命令差异避坑
 2. [02 - IM 交互卡片、定时节奏与顺手能力](docs/02-im-cards-and-cadence.md)
    - “10 分钟快扫 + 每日 09:30 汇总 + 6 小时温和提醒”节奏设计
    - 卡片交互设计：「标已读」按钮即时变绿确认、「可退订」提示与口述代办退订
-   - 只用 `BODY.PEEK` 读取摘要，避免扫描脚本自己把未读邮件标成已读
+   - 扫描不触发已读：Himalaya 读信封/读正文默认都不加 `\Seen`（只有 `--seen` 才标）；自己写 `imaplib` 时才必须用 `BODY.PEEK[]`
    - 延伸场景：海外注册与安全自动填码、行程核对、`SPF`/`DKIM` 防钓鱼核验
 3. [03 - 硬规则过滤与“宁可漏标不误伤”安全边界](docs/03-rule-engine-and-safety.md)
    - 为什么日常扫描与自动标已读**不让大模型去猜**，而是走确定性本地脚本
